@@ -1,0 +1,99 @@
+;
+; Copyright (c) 2020 Raspberry Pi (Trading) Ltd.
+; SPDX-License-Identifier: BSD-3-Clause
+;
+; RP2350 Datasheet Section 11.6.7 / Pico SDK PIO I2C Master Program
+; Used on pio0 SM0 for 24AA32AF EEPROM (GP12 = SDA, GP13 = SCL).
+
+.program i2c
+.side_set 1 opt pindirs
+
+; TX Encoding (16-bit halfwords, MSB first):
+; | 15:10 | 9     | 8:1  | 0   |
+; | Instr | Final | Data | NAK |
+;
+; If Instr > 0, no data payload; next (Instr + 1) words are executed via out exec, 16.
+; Otherwise, shift out 8 data bits followed by 1 ACK/NAK bit.
+
+do_nack:
+    jmp y-- entry_point        ; Continue if NAK was expected (Final == 1)
+    irq wait 0 rel             ; Unexpected NAK: halt SM and assert IRQ flag
+
+do_byte:
+    set x, 7                   ; Loop 8 bits
+bitloop:
+    out pindirs, 1         [7] ; Drive data bit (or 1=release for read)
+    nop             side 1 [2] ; Release SCL high
+    wait 1 pin, 1          [4] ; Wait for SCL high (supports clock stretching)
+    in pins, 1             [7] ; Sample SDA mid-pulse
+    jmp x-- bitloop side 0 [7] ; Drive SCL low
+
+    ; Handle ACK/NAK pulse
+    out pindirs, 1         [7] ; Send ACK (0) on reads, or release (1) on writes
+    nop             side 1 [7] ; Release SCL high
+    wait 1 pin, 1          [7] ; Wait for SCL high
+    jmp pin do_nack side 0 [2] ; If SDA is high (NAK), branch to do_nack; else ACK
+
+public entry_point:
+.wrap_target
+    out x, 6                   ; Unpack instruction count (0..63)
+    out y, 1                   ; Unpack Final (NAK-ignore) bit
+    jmp !x do_byte             ; Instr == 0 -> data byte record
+    out null, 32               ; Discard remainder of instruction header word
+do_exec:
+    out exec, 16               ; Execute one PIO instruction from TX FIFO
+    jmp x-- do_exec            ; Repeat (Instr + 1) times
+.wrap
+
+% c-sdk {
+
+#include "hardware/clocks.h"
+#include "hardware/gpio.h"
+
+static inline void i2c_program_init(PIO pio, uint sm, uint offset, uint pin_sda, uint pin_scl, uint baud_hz) {
+    assert(pin_scl == pin_sda + 1);
+    pio_sm_config c = i2c_program_get_default_config(offset);
+
+    sm_config_set_out_pins(&c, pin_sda, 1);
+    sm_config_set_set_pins(&c, pin_sda, 1);
+    sm_config_set_in_pins(&c, pin_sda);
+    sm_config_set_sideset_pins(&c, pin_scl);
+    sm_config_set_jmp_pin(&c, pin_sda);
+
+    sm_config_set_out_shift(&c, false, true, 16);
+    sm_config_set_in_shift(&c, false, true, 8);
+
+    float div = (float)clock_get_hz(clk_sys) / (32.0f * (float)baud_hz);
+    sm_config_set_clkdiv(&c, div);
+
+    // Avoid glitching the bus while connecting PIO, then invert OE AFTER pio_gpio_init()
+    gpio_pull_up(pin_sda);
+    gpio_pull_up(pin_scl);
+    uint32_t pin_mask = (1u << pin_sda) | (1u << pin_scl);
+    pio_sm_set_pins_with_mask(pio, sm, pin_mask, pin_mask);
+    pio_sm_set_pindirs_with_mask(pio, sm, pin_mask, pin_mask);
+    pio_gpio_init(pio, pin_sda);
+    gpio_set_oeover(pin_sda, GPIO_OVERRIDE_INVERT);
+    pio_gpio_init(pio, pin_scl);
+    gpio_set_oeover(pin_scl, GPIO_OVERRIDE_INVERT);
+    pio_sm_set_pins_with_mask(pio, sm, 0, pin_mask);
+
+    // Clear IRQ flag and keep it masked from system NVIC (polled by driver)
+    pio_set_irq0_source_enabled(pio, (enum pio_interrupt_source)((uint)pis_interrupt0 + sm), false);
+    pio_set_irq1_source_enabled(pio, (enum pio_interrupt_source)((uint)pis_interrupt0 + sm), false);
+    pio_interrupt_clear(pio, sm);
+
+    pio_sm_init(pio, sm, offset + i2c_offset_entry_point, &c);
+    pio_sm_set_enabled(pio, sm, true);
+}
+
+%}
+
+.program set_scl_sda
+.side_set 1 opt
+
+; Instruction table for START / STOP / RSTART emitted via out exec, 16
+    set pindirs, 0 side 0 [7] ; SCL = 0, SDA = 0
+    set pindirs, 1 side 0 [7] ; SCL = 0, SDA = 1
+    set pindirs, 0 side 1 [7] ; SCL = 1, SDA = 0
+    set pindirs, 1 side 1 [7] ; SCL = 1, SDA = 1
